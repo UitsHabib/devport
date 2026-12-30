@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+"""devport - one stable port per project, shared between humans and AI agents.
+
+Registry: ~/.devport/registry.db (override: DEVPORT_DB)
+Pools:    web 4200-4999, api 8200-8999
+"""
+
+import argparse
+import json
+import os
+import shlex
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+VERSION = "0.1.0"
+POOLS = {"web": (4200, 4999), "api": (8200, 8999)}
+DB_PATH = os.environ.get("DEVPORT_DB") or os.path.expanduser("~/.devport/registry.db")
+
+WEB_HINTS = {"node", "pnpm", "npm", "npx", "bun", "bunx", "deno", "vite", "next", "nuxt", "astro", "remix", "expo", "ng", "vue-cli-service"}
+API_HINTS = {"python", "python3", "uvicorn", "gunicorn", "flask", "fastapi", "hypercorn", "daphne", "manage.py", "poetry", "uv", "streamlit", "gradio", "celery"}
+
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def die(msg, code=1):
+    print(f"devport: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def warn(msg):
+    print(f"devport: {msg}", file=sys.stderr)
+
+
+def short(path):
+    if not path:
+        return ""
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path.startswith(home) else path
+
+
+def connect():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True, mode=0o700)
+    conn = sqlite3.connect(DB_PATH, timeout=5, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ports (
+            name       TEXT PRIMARY KEY,
+            port       INTEGER NOT NULL UNIQUE,
+            pool       TEXT NOT NULL,
+            cwd        TEXT,
+            command    TEXT,
+            pid        INTEGER,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    return conn
+
+
+def listeners():
+    """Return {port: [ {pid, cmd, addr}, ... ]} for all TCP LISTEN sockets."""
+    try:
+        out = subprocess.run(
+            ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+    except Exception:
+        return {}
+    res = {}
+    pid = None
+    cmd = None
+    for line in out.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+            cmd = None
+        elif line.startswith("c"):
+            cmd = line[1:]
+        elif line.startswith("n") and pid is not None:
+            try:
+                port = int(line[1:].rsplit(":", 1)[1])
+            except ValueError:
+                continue
+            lst = res.setdefault(port, [])
+            if not any(e["pid"] == pid for e in lst):
+                lst.append({"pid": pid, "cmd": cmd or "?", "addr": line[1:]})
+    return res
+
+
+def cwd_of(pid):
+    try:
+        out = subprocess.run(
+            ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+    except Exception:
+        return None
+    for line in out.splitlines():
+        if line.startswith("n") and len(line) > 1:
+            return line[1:]
+    return None
+
+
+def pool_for_port(port):
+    for name, (lo, hi) in POOLS.items():
+        if lo <= port <= hi:
+            return name
+    return "custom"
+
+
+def infer_pool(cmd):
+    tokens = set()
+    for t in cmd:
+        tokens.add(os.path.basename(t))
+    if tokens & API_HINTS:
+        return "api"
+    return "web"
+
+
+def status_of(row, live, cache=None):
+    """Return (status, detail) where status is live | dead | conflict."""
+    cache = cache if cache is not None else {}
+    ls = live.get(row["port"], [])
+    if not ls:
+        return "dead", ""
+    own, foreign = [], []
+    for e in ls:
+        pid = e["pid"]
+        if pid not in cache:
+            cache[pid] = cwd_of(pid)
+        is_own = (row["pid"] is not None and pid == row["pid"]) or (
+            row["cwd"] and cache[pid] == row["cwd"]
+        )
+        (own if is_own else foreign).append(e)
+    if own and not foreign:
+        pids = ",".join(str(e["pid"]) for e in own)
+        return "live", f"{own[0]['cmd']} pid {pids}"
+    if foreign and not own:
+        f = foreign[0]
+        where = short(cache.get(f["pid"]) or "")
+        return "conflict", f"{f['cmd']} pid {f['pid']} in {where or '?'}"
+    pids = ",".join(str(e["pid"]) for e in own)
+    return "conflict", f"live pid {pids} + foreign on same port"
+
+
+def allocate(conn, name, pool, cwd=None):
+    """Return (row, created). Idempotent: an existing name always keeps its port."""
+    existing = conn.execute("SELECT * FROM ports WHERE name=?", (name,)).fetchone()
+    if existing:
+        return dict(existing), False
+    if pool not in POOLS:
+        die(f"unknown pool '{pool}' (choose from: {', '.join(POOLS)})")
+    lo, hi = POOLS[pool]
+    live = listeners()
+    for _ in range(25):
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = conn.execute("SELECT * FROM ports WHERE name=?", (name,)).fetchone()
+            if existing:
+                conn.execute("ROLLBACK")
+                return dict(existing), False
+            taken = {r[0] for r in conn.execute("SELECT port FROM ports")} | set(live.keys())
+            port = next((p for p in range(lo, hi + 1) if p not in taken), None)
+            if port is None:
+                conn.execute("ROLLBACK")
+                die(f"pool '{pool}' ({lo}-{hi}) is full; release a name you no longer use")
+            ts = now_iso()
+            conn.execute(
+                "INSERT INTO ports(name, port, pool, cwd, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+                (name, port, pool, cwd, ts, ts),
+            )
+            conn.execute("COMMIT")
+            return dict(conn.execute("SELECT * FROM ports WHERE name=?", (name,)).fetchone()), True
+        except sqlite3.IntegrityError:
+            conn.execute("ROLLBACK")
+            continue
+    die("could not allocate a port (concurrent allocation); try again")
+
+
+def get_row(conn, name):
+    row = conn.execute("SELECT * FROM ports WHERE name=?", (name,)).fetchone()
+    if not row:
+        die(f"no port reserved for '{name}'. Reserve one with: devport reserve {name}")
+    return dict(row)
+
+
+# ---------------------------------------------------------------- commands
+
+
+def cmd_run(argv):
+    if "--" in argv:
+        i = argv.index("--")
+        head, cmd = argv[:i], argv[i + 1:]
+        p = argparse.ArgumentParser(prog="devport run")
+        p.add_argument("name")
+        p.add_argument("--pool", choices=list(POOLS))
+        p.add_argument("--cwd")
+        args = p.parse_args(head)
+    else:
+        p = argparse.ArgumentParser(prog="devport run")
+        p.add_argument("name")
+        p.add_argument("--pool", choices=list(POOLS))
+        p.add_argument("--cwd")
+        p.add_argument("cmd", nargs=argparse.REMAINDER)
+        args = p.parse_args(argv)
+        cmd = args.cmd
+
+    if len(cmd) == 1 and " " in cmd[0]:
+        cmd = shlex.split(cmd[0])
+    if not cmd:
+        die("nothing to run. usage: devport run <name> -- <command...>")
+
+    cwd = os.path.abspath(args.cwd or os.getcwd())
+    conn = connect()
+    pool = args.pool or infer_pool(cmd)
+    row, created = allocate(conn, args.name, pool, cwd)
+    port = row["port"]
+
+    live = listeners().get(port, [])
+    if live:
+        cache = {}
+        own = []
+        foreign = []
+        for e in live:
+            pid = e["pid"]
+            if pid not in cache:
+                cache[pid] = cwd_of(pid)
+            if (row["pid"] is not None and pid == row["pid"]) or (row["cwd"] and cache[pid] == row["cwd"]):
+                own.append(e)
+            else:
+                foreign.append(e)
+        if own and not foreign:
+            die(f"'{args.name}' is already running on http://localhost:{port} "
+                f"(pid {','.join(str(e['pid']) for e in own)}). Stop it first; do not start a second copy.")
+        if foreign:
+            f = foreign[0]
+            die(f"port {port} for '{args.name}' is in use by {f['cmd']} (pid {f['pid']}) "
+                f"in {short(cache.get(f['pid']) or '?')}. Nothing was changed. "
+                f"Stop that process or pick a different name.")
+    if created:
+        warn(f"reserved '{args.name}' -> {port}")
+    ts = now_iso()
+    conn.execute(
+        "UPDATE ports SET cwd=?, command=?, pid=?, updated_at=? WHERE name=?",
+        (cwd, " ".join(shlex.quote(c) for c in cmd), os.getpid(), ts, args.name),
+    )
+
+    env = os.environ.copy()
+    env["PORT"] = str(port)
+    env["DEVPORT_NAME"] = args.name
+    env["DEVPORT_URL"] = f"http://localhost:{port}"
+    print(f"devport: {args.name} -> http://localhost:{port} (PORT={port})", file=sys.stderr, flush=True)
+    try:
+        os.execvpe(cmd[0], cmd, env)
+    except FileNotFoundError:
+        conn.execute("UPDATE ports SET pid=NULL WHERE name=?", (args.name,))
+        die(f"command not found: {cmd[0]}", 127)
+    except PermissionError:
+        conn.execute("UPDATE ports SET pid=NULL WHERE name=?", (args.name,))
+        die(f"not executable: {cmd[0]}", 126)
+
+
+def cmd_reserve(argv):
+    p = argparse.ArgumentParser(prog="devport reserve")
+    p.add_argument("name")
+    p.add_argument("--pool", choices=list(POOLS), default="web")
+    p.add_argument("--cwd")
+    args = p.parse_args(argv)
+    cwd = os.path.abspath(args.cwd or os.getcwd())
+    conn = connect()
+    row, created = allocate(conn, args.name, args.pool, cwd)
+    if created:
+        warn(f"reserved '{args.name}' -> {row['port']}")
+    print(row["port"])
+
+
+def cmd_get(argv):
+    p = argparse.ArgumentParser(prog="devport get")
+    p.add_argument("name")
+    p.add_argument("--url", action="store_true", help="print http://localhost:<port>")
+    args = p.parse_args(argv)
+    row = get_row(connect(), args.name)
+    print(f"http://localhost:{row['port']}" if args.url else row["port"])
+
+
+def cmd_list(argv):
+    p = argparse.ArgumentParser(prog="devport list")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+    conn = connect()
+    rows = [dict(r) for r in conn.execute("SELECT * FROM ports ORDER BY port")]
+    live = listeners()
+    cache = {}
+    out = []
+    for row in rows:
+        st, detail = status_of(row, live, cache)
+        out.append({**row, "status": st, "detail": detail})
+
+    registered = {r["port"] for r in rows}
+    unmanaged = []
+    for port, ls in sorted(live.items()):
+        if port in registered:
+            continue
+        if not any(lo <= port <= hi for lo, hi in POOLS.values()):
+            continue
+        for e in ls:
+            if e["pid"] not in cache:
+                cache[e["pid"]] = cwd_of(e["pid"])
+            unmanaged.append({"port": port, "pid": e["pid"], "cmd": e["cmd"], "cwd": cache[e["pid"]]})
+
+    if args.json:
+        print(json.dumps({"ports": out, "unmanaged": unmanaged}, indent=2))
+        return
+
+    if not rows:
+        print("No ports registered yet. Start a server with: devport run <name> -- <command>")
+    else:
+        headers = ["NAME", "PORT", "STATUS", "DETAIL", "DIR"]
+        table = []
+        for r in out:
+            st = r["status"].upper()
+            table.append([r["name"], str(r["port"]), st, r["detail"], short(r["cwd"])])
+        widths = [max(len(row[i]) for row in [headers] + table) for i in range(len(headers))]
+        fmt = "  ".join("{:<%d}" % w for w in widths)
+        print(fmt.format(*headers).rstrip())
+        for row in table:
+            print(fmt.format(*row).rstrip())
+
+    if unmanaged:
+        print("\nUnmanaged listeners in devport pools (not in registry):")
+        headers = ["PORT", "PID", "CMD", "DIR"]
+        table = [[str(u["port"]), str(u["pid"]), u["cmd"], short(u["cwd"])] for u in unmanaged]
+        widths = [max(len(row[i]) for row in [headers] + table) for i in range(len(headers))]
+        fmt = "  ".join("{:<%d}" % w for w in widths)
+        print(fmt.format(*headers).rstrip())
+        for row in table:
+            print(fmt.format(*row).rstrip())
+
+
+def cmd_open(argv):
+    p = argparse.ArgumentParser(prog="devport open")
+    p.add_argument("name")
+    args = p.parse_args(argv)
+    conn = connect()
+    row = get_row(conn, args.name)
+    port = row["port"]
+    st, _ = status_of(row, listeners(), {})
+    if st != "live":
+        warn(f"'{args.name}' is not running on port {port} right now; opening anyway")
+    url = f"http://localhost:{port}"
+    print(url)
+    if sys.platform == "darwin":
+        subprocess.run(["open", url])
+    else:
+        import webbrowser
+        webbrowser.open(url)
+
+
+def cmd_adopt(argv):
+    p = argparse.ArgumentParser(prog="devport adopt")
+    p.add_argument("name")
+    p.add_argument("port", type=int)
+    p.add_argument("--cwd")
+    p.add_argument("--force", action="store_true", help="register even if nothing is listening")
+    args = p.parse_args(argv)
+    port = args.port
+    if not (1 <= port <= 65535):
+        die("port must be between 1 and 65535")
+    conn = connect()
+    live = listeners().get(port, [])
+    if not live and not args.force:
+        die(f"nothing is listening on port {port}; start the server first or pass --force")
+
+    row = conn.execute("SELECT * FROM ports WHERE name=?", (args.name,)).fetchone()
+    if row:
+        if row["port"] != port:
+            die(f"'{args.name}' is already registered on port {row['port']} (release it first to change)")
+        print(f"already registered: {args.name} -> {port}")
+        return
+    other = conn.execute("SELECT * FROM ports WHERE port=?", (port,)).fetchone()
+    if other:
+        die(f"port {port} is already registered to '{other['name']}'")
+
+    cwd = os.path.abspath(args.cwd) if args.cwd else (cwd_of(live[0]["pid"]) if live else None)
+    pid = live[0]["pid"] if live else None
+    command = live[0]["cmd"] if live else None
+    pool = pool_for_port(port)
+    ts = now_iso()
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute(
+        "INSERT INTO ports(name, port, pool, cwd, command, pid, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        (args.name, port, pool, cwd, command, pid, ts, ts),
+    )
+    conn.execute("COMMIT")
+    print(f"adopted: {args.name} -> {port} ({short(cwd) if cwd else 'cwd unknown'})")
+
+
+def cmd_release(argv):
+    p = argparse.ArgumentParser(prog="devport release")
+    p.add_argument("name")
+    p.add_argument("--force", action="store_true", help="release even if the server is running")
+    args = p.parse_args(argv)
+    conn = connect()
+    row = get_row(conn, args.name)
+    st, detail = status_of(row, listeners(), {})
+    if st == "live" and not args.force:
+        die(f"'{args.name}' is running ({detail}); stop it first or pass --force")
+    conn.execute("DELETE FROM ports WHERE name=?", (args.name,))
+    print(f"released: {args.name} (port {row['port']} is free again)")
+
+
+def usage():
+    print(
+        f"""devport {VERSION} - stable, shared dev-server ports
+
+usage: devport <command> [options]
+
+commands:
+  run <name> [--pool web|api] -- <command...>   run a command on the name's port (exports PORT)
+  reserve <name> [--pool web|api] [--cwd DIR]   reserve the name's port without running
+  get <name> [--url]                            print the name's port
+  list [--json]                                 show ports, live/dead status, stray listeners
+  open <name>                                   open http://localhost:<port>
+  adopt <name> <port> [--cwd DIR] [--force]     register an already-running server
+  release <name> [--force]                      free a name so its port can be reused
+
+environment:
+  DEVPORT_DB    registry path (default: ~/.devport/registry.db)
+
+pools: web 4200-4999, api 8200-8999
+"""
+    )
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        usage()
+        return
+    if argv[0] in ("-V", "--version", "version"):
+        print(f"devport {VERSION}")
+        return
+    cmd, rest = argv[0], argv[1:]
+    handlers = {
+        "run": cmd_run,
+        "reserve": cmd_reserve,
+        "get": cmd_get,
+        "list": cmd_list,
+        "ls": cmd_list,
+        "open": cmd_open,
+        "adopt": cmd_adopt,
+        "release": cmd_release,
+        "rm": cmd_release,
+    }
+    if cmd not in handlers:
+        die(f"unknown command '{cmd}'. Run 'devport --help'.")
+    handlers[cmd](rest)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
